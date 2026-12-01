@@ -98,6 +98,8 @@ class arangodb(InitDriver, ConnectionDSNBackend):
         """
         Establish connection to ArangoDB.
         """
+        # A previous connection() left its client (and HTTP sessions) open.
+        await self._release_client()
         self._connection = None
         self._connected = False
 
@@ -143,11 +145,24 @@ class arangodb(InitDriver, ConnectionDSNBackend):
 
         except Exception as err:
             self._logger.exception(f"ArangoDB Connection Error: {err}")
+            # ArangoClient opens its aiohttp sessions in __init__: close them,
+            # or a failed connect leaks an "Unclosed client session".
+            await self._release_client()
             raise DriverError(
                 message=f"ArangoDB Connection Error: {err}"
             ) from err
 
     connect = connection
+
+    async def _release_client(self) -> None:
+        """Close the current ArangoClient and its HTTP sessions, never raising."""
+        client, self._client = self._client, None
+        if client is None:
+            return
+        try:
+            await client.close()
+        except Exception as err:  # noqa: BLE001  # pylint: disable=broad-except
+            self._logger.warning(f"Error closing ArangoDB client: {err}")
 
     async def close(self):
         """
