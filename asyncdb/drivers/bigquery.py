@@ -1,27 +1,30 @@
-import os
-from typing import Any, Optional, Union
-from collections.abc import Iterable
-import uuid
-from enum import Enum
-import re
-from pathlib import Path, PurePath
-from dataclasses import is_dataclass
 import asyncio
-import aiofiles
-import pandas_gbq
-import pandas as pd
-import pyarrow
 import datetime
-from google.cloud import storage
+import re
+import uuid
+from collections.abc import Iterable
+from dataclasses import is_dataclass
+from enum import Enum
+from io import BytesIO
+from pathlib import Path, PurePath
+from typing import Any, Optional, Union
+
+import aiofiles
+import pandas as pd
+import pandas_gbq
+import pyarrow
+import pyarrow.parquet as parquet
 from google.cloud import bigquery as bq
-from google.cloud.exceptions import Conflict, NotFound
+from google.cloud import storage
 from google.cloud.bigquery import LoadJobConfig, SourceFormat
+from google.cloud.exceptions import Conflict, NotFound
 from google.oauth2 import service_account
-from .sql import SQLDriver
+
 from ..exceptions import DriverError
 from ..interfaces.model import ModelBackend
 from ..models import Model
 from ..utils.types import Entity
+from .sql import SQLDriver
 
 
 class bigquery(SQLDriver, ModelBackend):
@@ -30,41 +33,49 @@ class bigquery(SQLDriver, ModelBackend):
     _test_query = "SELECT 1"
     _dsn_template: str = ""
 
-    def __init__(self, dsn: str = "", loop: asyncio.AbstractEventLoop = None, params: dict = None, **kwargs) -> None:
+    def __init__(
+        self,
+        dsn: str = "",
+        loop: asyncio.AbstractEventLoop = None,
+        params: dict = None,
+        **kwargs,
+    ) -> None:
+        params = params or {}
         self._credentials = params.get("credentials")
         if self._credentials:
             if isinstance(self._credentials, str):
                 self._credentials = Path(self._credentials).expanduser().resolve()
             elif isinstance(self._credentials, PurePath):
                 self._credentials = self._credentials.resolve()
-        self._account = None
+        self.credentials = None
         self._dsn = ""
         self._project_id = params.get("project_id")
         super().__init__(dsn=dsn, loop=loop, params=params, **kwargs)
-        if not self._credentials:
-            self._account = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", None)
-        if self._account is None and self._credentials is None:
-            raise DriverError("BigQuery: Missing account Credentials")
         # BigQuery does not use traditional connections
         self._connection = None
 
-    async def connection(self):
+    async def connection(self) -> "bigquery":
         """Initialize BigQuery client.
         Assuming that authentication is handled outside
         (via environment variables or similar)
         """
         try:
             if self._credentials:  # usage of explicit credentials
-                self.credentials = service_account.Credentials.from_service_account_file(self._credentials)
+                self.credentials = await self._thread_func(
+                    service_account.Credentials.from_service_account_file,
+                    self._credentials,
+                )
                 if not self._project_id:
                     self._project_id = self.credentials.project_id
-                self._connection = bq.Client(credentials=self.credentials, project=self._project_id)
-                self._connected = True
+                self._connection = await self._thread_func(
+                    bq.Client, credentials=self.credentials, project=self._project_id
+                )
             else:
-                self.credentials = self._account
-                self._connection = bq.Client(project=self._project_id)
+                self._connection = await self._thread_func(bq.Client, project=self._project_id)
+            self._project_id = self._project_id or self._connection.project
+            self._connected = True
         except Exception as e:
-            raise DriverError(f"BigQuery: Error initializing client: {e}")
+            raise DriverError(f"BigQuery: Error initializing client: {e}") from e
         return self
 
     async def close(self):
@@ -72,7 +83,7 @@ class bigquery(SQLDriver, ModelBackend):
         self._connected = False
         self._connection = None
 
-    async def execute(self, query, **kwargs):
+    async def execute(self, query: str, **kwargs: Any) -> tuple[Any, Optional[Exception]]:
         """
         Execute a BigQuery query
         """
@@ -81,26 +92,17 @@ class bigquery(SQLDriver, ModelBackend):
         if not self._connection:
             await self.connection()
         try:
-            job = self._connection.query(query, **kwargs)
-            result = job.result()  # Waits for the query to finish
+            job = await self._thread_func(self._connection.query, query, **kwargs)
+            result = await self._thread_func(job.result)
         except Exception as e:
             error = e
         return result, error
 
-    async def execute_many(self, query, **kwargs):
+    async def execute_many(self, query: str, **kwargs: Any) -> tuple[Any, Optional[Exception]]:
         """
         Execute a BigQuery query
         """
-        result = None
-        error = None
-        if not self._connection:
-            await self.connection()
-        try:
-            job = self._connection.query(query, **kwargs)
-            result = job.result()  # Waits for the query to finish
-        except Exception as e:
-            error = e
-        return result, error
+        return await self.execute(query, **kwargs)
 
     async def prepare(self, sentence: str, **kwargs):
         pass
@@ -112,15 +114,30 @@ class bigquery(SQLDriver, ModelBackend):
         args = {}
         _type = kwargs.pop("type", "json")
         if _type == "json":
-            args = {"source_format": bq.SourceFormat.NEWLINE_DELIMITED_JSON, "autodetect": True}
+            args = {
+                "source_format": bq.SourceFormat.NEWLINE_DELIMITED_JSON,
+                "autodetect": True,
+            }
         args = {**kwargs, **args}
         return bq.LoadJobConfig(**args)
 
-    async def create_dataset(self, dataset_id: str):
+    async def create_dataset(
+        self,
+        dataset_id: str,
+        location: Optional[str] = None,
+        default_table_expiration_ms: Optional[int] = None,
+    ) -> bq.Dataset:
+        """Create a dataset, optionally setting its region and default table lifetime."""
+        if not self._connection:
+            await self.connection()
         try:
-            dataset_ref = bq.DatasetReference(self._connection.project, dataset_id)
+            dataset_ref = bq.DatasetReference(self._project_id or self._connection.project, dataset_id)
             dataset_obj = bq.Dataset(dataset_ref)
-            dataset_obj = self._connection.create_dataset(dataset_obj)
+            if location is not None:
+                dataset_obj.location = location
+            if default_table_expiration_ms is not None:
+                dataset_obj.default_table_expiration_ms = default_table_expiration_ms
+            dataset_obj = await self._thread_func(self._connection.create_dataset, dataset_obj)
             return dataset_obj
         except Conflict:
             self._logger.warning(f"Dataset {self._connection.project}.{dataset_obj.dataset_id} already exists")
@@ -131,10 +148,18 @@ class bigquery(SQLDriver, ModelBackend):
 
     create_keyspace = create_dataset
 
-    async def drop_dataset(self, dataset_id: str):
+    async def drop_dataset(self, dataset_id: str) -> bool:
+        """Delete a dataset and its contents, connecting lazily."""
+        if not self._connection:
+            await self.connection()
         try:
-            dataset_ref = bq.DatasetReference(self._connection.project, dataset_id)
-            self._connection.delete_dataset(dataset_ref, delete_contents=True, not_found_ok=True)
+            dataset_ref = bq.DatasetReference(self._project_id or self._connection.project, dataset_id)
+            await self._thread_func(
+                self._connection.delete_dataset,
+                dataset_ref,
+                delete_contents=True,
+                not_found_ok=True,
+            )
             return True
         except Exception as exc:
             self._logger.error(f"Error deleting Dataset: {exc}")
@@ -142,7 +167,15 @@ class bigquery(SQLDriver, ModelBackend):
 
     drop_keyspace = drop_dataset
 
-    async def create_table(self, dataset_id, table_id, schema):
+    async def create_table(
+        self,
+        dataset_id: str,
+        table_id: str,
+        schema: Iterable[bq.SchemaField],
+        clustering_fields: Optional[list[str]] = None,
+        time_partitioning: Optional[bq.TimePartitioning] = None,
+        expires: Optional[datetime.datetime] = None,
+    ) -> bq.Table:
         """
         Create a new table in the specified BigQuery dataset.
         :param dataset_id: The ID of the dataset
@@ -152,22 +185,26 @@ class bigquery(SQLDriver, ModelBackend):
         if not self._connection:
             await self.connection()
 
-        dataset_ref = bq.DatasetReference(self._connection.project, dataset_id)
+        dataset_ref = bq.DatasetReference(self._project_id or self._connection.project, dataset_id)
         table_ref = dataset_ref.table(table_id)
         table = bq.Table(table_ref, schema=schema)
+        if clustering_fields is not None:
+            table.clustering_fields = clustering_fields
+        if time_partitioning is not None:
+            table.time_partitioning = time_partitioning
+        if expires is not None:
+            table.expires = expires
         try:
-            table = self._connection.create_table(table)  # API request
+            table = await self._thread_func(self._connection.create_table, table)
             self._logger.info(f"Created table {table.project}.{table.dataset_id}.{table.table_id}")
             return table
         except Conflict:
-            self._logger.warning(
-                f"Table {table.project}.{table.dataset_id}.{table.table_id} already exists"
-            )
+            self._logger.warning(f"Table {table.project}.{table.dataset_id}.{table.table_id} already exists")
             return table
         except Exception as e:
             raise DriverError(f"BigQuery: Error creating table: {e}") from e
 
-    async def truncate_table(self, table_id: str, dataset_id: str):
+    async def truncate_table(self, table_id: str, dataset_id: str) -> bool:
         """
         Truncate a BigQuery table by overwriting it with an empty table.
 
@@ -183,72 +220,75 @@ class bigquery(SQLDriver, ModelBackend):
 
         try:
             # Reference to the dataset and table
-            dataset_ref = self._connection.dataset(dataset_id)
+            project = self._project_id or self._connection.project
+            dataset_ref = bq.DatasetReference(project, dataset_id)
             table_ref = dataset_ref.table(table_id)
 
             # Ensure the table exists
             try:
-                table = self._connection.get_table(table_ref)
+                await self._thread_func(self._connection.get_table, table_ref)
             except NotFound:
-                raise DriverError(
-                    f"BigQuery: Table `{dataset_id}.{table_id}` does not exist."
-                )
+                raise DriverError(f"BigQuery: Table `{dataset_id}.{table_id}` does not exist.")
 
             # Configure the query job to overwrite the table
             job_config = bq.QueryJobConfig(
                 destination=table_ref,
                 write_disposition=bq.WriteDisposition.WRITE_TRUNCATE,
-                allow_large_results=True
+                allow_large_results=True,
             )
 
             # Execute a query that selects no rows, effectively truncating the table
-            query = f"SELECT * FROM `{self._project_id}.{dataset_id}.{table_id}` WHERE FALSE"
+            query = f"SELECT * FROM `{project}.{dataset_id}.{table_id}` WHERE FALSE"
 
             self._logger.debug(f"Truncating table with query: {query}")
-            job = self._connection.query(query, job_config=job_config)
+            job = await self._thread_func(self._connection.query, query, job_config=job_config)
 
             # Wait for the job to complete
-            await asyncio.get_event_loop().run_in_executor(None, job.result)
+            await self._thread_func(job.result)
 
             self._logger.info(f"Successfully truncated table `{dataset_id}.{table_id}`.")
             return True
         except DriverError:
             raise
         except Exception as e:
-            self._logger.error(
-                f"BigQuery: Error truncating table `{dataset_id}.{table_id}`: {e}"
-            )
-            raise DriverError(
-                f"BigQuery: Error truncating table `{dataset_id}.{table_id}`: {e}"
-            ) from e
+            self._logger.error(f"BigQuery: Error truncating table `{dataset_id}.{table_id}`: {e}")
+            raise DriverError(f"BigQuery: Error truncating table `{dataset_id}.{table_id}`: {e}") from e
 
-    async def query(self, sentence: str, factory: Optional[str] = None, **kwargs):
+    async def query(self, sentence: str, factory: Optional[str] = None, **kwargs: Any) -> Any:
+        """Execute a query and serialize results without blocking on SDK I/O."""
         if not self._connection:
             await self.connection()
         await self.valid_operation(sentence)
         self.start_timing()
-        if factory:
+        if factory and factory != "tuple":
             self.output_format(factory)
         error = None
         result = None
         try:
-            job = self._connection.query(sentence, **kwargs)
-            if factory == 'pandas':
-                result = job.to_dataframe()
-            elif factory == 'tuple':
-                result = [tuple(row.values()) for row in job]
+            job = await self._thread_func(self._connection.query, sentence, **kwargs)
+            if factory == "pandas":
+                result = await self._thread_func(job.to_dataframe)
+            elif factory == "tuple":
+                result = await self._thread_func(lambda: [tuple(row.values()) for row in job.result()])
             else:
-                result = job.result()
+                result = await self._thread_func(job.result)
+                if self._serializer != self.output:
+                    # RowIterator pagination can perform further network requests.
+                    result = await self._thread_func(list, result)
         except Exception as e:
             error = f"BigQuery: Error executing query: {e}"
         finally:
             self.generated_at()
-            return [None, error] if error else await self._serializer(result, error)
+        if error:
+            return [None, error]
+        if factory == "tuple":
+            return [result, error]
+        return await self._serializer(result, error)
 
     async def queryrow(self, sentence: str):
         pass
 
-    async def fetch(self, sentence: str, use_pandas: bool = False, **kwargs):
+    async def fetch(self, sentence: str, use_pandas: bool = False, **kwargs: Any) -> Any:
         """fetch.
 
         Get a Query directly into a Pandas Dataframe.
@@ -263,23 +303,54 @@ class bigquery(SQLDriver, ModelBackend):
         result = None
         try:
             if use_pandas is True:
-                result = pandas_gbq.read_gbq(
+                result = await self._thread_func(
+                    pandas_gbq.read_gbq,
                     sentence,
-                    project_id=self._project_id,
+                    project_id=self._project_id or self._connection.project,
                     credentials=self.credentials,
                     dialect="standard",
                     use_bqstorage_api=True,
                     **kwargs,
                 )
             else:
-                result = self._connection.query(sentence, **kwargs).to_dataframe()
+                job = await self._thread_func(self._connection.query, sentence, **kwargs)
+                result = await self._thread_func(job.to_dataframe)
         except Exception as e:
             error = f"BigQuery: Error executing Fetch: {e}"
         finally:
             self.generated_at()
-            if error:
-                return [None, error]
-            return (result, error)  # pylint: disable=W0150
+        if error:
+            return [None, error]
+        return result, error
+
+    async def fetch_arrow(
+        self,
+        sentence: str,
+        *,
+        bqstorage_client: Any = None,
+        create_bqstorage_client: bool = True,
+        **kwargs: Any,
+    ) -> tuple[Optional[pyarrow.Table], Optional[str]]:
+        """Fetch an Arrow table using the Storage Read API when available.
+
+        Query options are forwarded to Client.query. Set create_bqstorage_client
+        to False to use REST; a supplied Storage client remains caller-owned.
+        Returns (table, error), like fetch(), and propagates cancellation.
+        """
+        await self.valid_operation(sentence)
+        self.start_timing()
+        try:
+            job = await self._thread_func(self._connection.query, sentence, **kwargs)
+            result = await self._thread_func(
+                job.to_arrow,
+                bqstorage_client=bqstorage_client,
+                create_bqstorage_client=create_bqstorage_client,
+            )
+            return result, None
+        except Exception as exc:
+            return None, f"BigQuery: Error executing Arrow fetch: {exc}"
+        finally:
+            self.generated_at()
 
     async def fetch_all(self, query, *args):
         """
@@ -287,41 +358,45 @@ class bigquery(SQLDriver, ModelBackend):
         """
         return await self.execute(query, *args)
 
-    async def fetch_one(self, query, *args):
-        """
-        Fetch all results from a BigQuery query
-        """
-        results = await self.execute(query, *args)
-        return [dict(row) for row in results]
+    async def fetch_one(self, query: str, **kwargs: Any) -> Optional[dict[str, Any]]:
+        """Fetch the first row as a dictionary, or None for an empty result."""
+        results, error = await self.execute(query, **kwargs)
+        if error is not None:
+            raise DriverError(f"BigQuery: Error fetching row: {error}") from error
+
+        def first_row() -> Optional[dict[str, Any]]:
+            row = next(iter(results), None)
+            return dict(row) if row is not None else None
+
+        return await self._thread_func(first_row)
 
     async def write(
         self,
-        data,
+        data: Union[pd.DataFrame, pyarrow.Table, list[dict[str, Any]]],
         table_id: str = None,
         dataset_id: str = None,
         use_streams: bool = False,
         use_pandas: bool = True,  # by default using BigQuery
         use_schema: Optional[Any] = None,
         if_exists: str = "append",
-        **kwargs,
-    ):
+        **kwargs: Any,
+    ) -> Any:
         """
         Write data to a BigQuery table.
         """
         if not self._connection:
             await self.connection()
         job = None
-        table = f"{self._project_id}.{dataset_id}.{table_id}"
+        project = self._project_id or self._connection.project
+        table = f"{project}.{dataset_id}.{table_id}"
+        disposition = {
+            "replace": bq.WriteDisposition.WRITE_TRUNCATE,
+            "append": bq.WriteDisposition.WRITE_APPEND,
+        }.get(if_exists, bq.WriteDisposition.WRITE_EMPTY)
         try:
             if isinstance(data, pd.DataFrame):
                 if use_pandas:
                     try:
-                        if if_exists == 'replace':
-                            disposition = 'WRITE_TRUNCATE',
-                        elif if_exists == 'append':
-                            disposition = 'WRITE_APPEND',
-                        else:
-                            disposition = 'WRITE_EMPTY',
                         job_config = bq.LoadJobConfig(
                             schema=use_schema,
                             write_disposition=disposition,
@@ -332,12 +407,14 @@ class bigquery(SQLDriver, ModelBackend):
                             table,
                             # if_exists=if_exists,
                             job_config=job_config,
-                            **kwargs
+                            **kwargs,
                         )
+                        await self._thread_func(job.result)
                     except pyarrow.lib.ArrowTypeError as err:
                         err_msg = str(err)
                         if col_match := re.search(
-                            r'column with name:\s*"([^"]+)"\s+and datatype:\s*"([^"]+)"', err_msg
+                            r'column with name:\s*"([^"]+)"\s+and datatype:\s*"([^"]+)"',
+                            err_msg,
                         ):
                             column_name = col_match[1]
                             received_dtype = col_match[2]
@@ -345,8 +422,7 @@ class bigquery(SQLDriver, ModelBackend):
                             column_name = "Unknown"
                             received_dtype = "Unknown"
                         # Try to extract expected datatype details
-                        if expected_match := re.search(
-                            r'to an appropriate pyarrow datatype:\s*(.+)$', err_msg):
+                        if expected_match := re.search(r"to an appropriate pyarrow datatype:\s*(.+)$", err_msg):
                             expected_dtype = expected_match[1].strip()
                         else:
                             expected_dtype = "Unknown"
@@ -365,12 +441,30 @@ class bigquery(SQLDriver, ModelBackend):
                     job = await self._thread_func(
                         data.to_gbq,
                         table,
-                        project_id=self._project_id,
+                        project_id=project,
                         credentials=self.credentials,
                         if_exists=if_exists,
                     )
+            elif isinstance(data, pyarrow.Table):
+                job_config = bq.LoadJobConfig(
+                    source_format=bq.SourceFormat.PARQUET,
+                    schema=use_schema,
+                    write_disposition=disposition,
+                )
+                load_table_from_file = self._connection.load_table_from_file
+
+                def load_arrow() -> Any:
+                    # The worker owns the buffer even if the awaiting task is cancelled.
+                    with BytesIO() as buffer:
+                        parquet.write_table(data, buffer)
+                        buffer.seek(0)
+                        load_job = load_table_from_file(buffer, table, job_config=job_config, **kwargs)
+                        load_job.result()
+                        return load_job
+
+                job = await self._thread_func(load_arrow)
             elif isinstance(data, list):
-                dataset_ref = self._connection.dataset(dataset_id)
+                dataset_ref = bq.DatasetReference(project, dataset_id)
                 table_ref = dataset_ref.table(table_id)
                 table = bq.Table(table_ref)
                 if use_streams:
@@ -380,12 +474,18 @@ class bigquery(SQLDriver, ModelBackend):
                 else:
                     job_config = bq.LoadJobConfig(
                         source_format=bq.SourceFormat.NEWLINE_DELIMITED_JSON,
+                        schema=use_schema,
+                        autodetect=use_schema is None,
+                        write_disposition=disposition,
                     )
                     job = await self._thread_func(
-                        self._connection.load_table_from_json, data, table, job_config=job_config, **kwargs
+                        self._connection.load_table_from_json,
+                        data,
+                        table,
+                        job_config=job_config,
+                        **kwargs,
                     )
-                    loop = asyncio.get_event_loop()
-                    await loop.run_in_executor(None, job.result)
+                    await self._thread_func(job.result)
                     if job.errors and len(job.errors) > 0:
                         raise RuntimeError(f"Job failed with errors: {job.errors}")
                     else:
@@ -400,25 +500,28 @@ class bigquery(SQLDriver, ModelBackend):
         self,
         source_uri: str,
         table: Any = None,
-        job_config=None,
+        job_config: Optional[bq.LoadJobConfig] = None,
         dataset_id: str = None,
         table_id: str = None,
-    ):
+    ) -> Any:
         """
         Load a BigQuery table from a Google Cloud Storage URI
         """
         if not self._connection:
             await self.connection()
         if not table:
-            dataset_ref = self._connection.dataset(dataset_id)
+            dataset_ref = bq.DatasetReference(self._project_id or self._connection.project, dataset_id)
             table_ref = dataset_ref.table(table_id)
             table = bq.Table(table_ref)
         try:
             job = await self._thread_func(
-                self._connection.load_table_from_uri, source_uri, table, job_config=job_config
+                self._connection.load_table_from_uri,
+                source_uri,
+                table,
+                job_config=job_config,
             )
-            job.result()  # Waits for table load to complete.
-            self._logger.info(f"Loaded {job.output_rows} rows into {table.project}.{table.dataset_id}.{table.table_id}")
+            await self._thread_func(job.result)
+            self._logger.info(f"Loaded {job.output_rows} rows into {table}")
             return job
         except Exception as e:
             raise DriverError(f"BigQuery: Error loading table from URI: {e}")
