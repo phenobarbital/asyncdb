@@ -37,33 +37,33 @@ async def shutdown(loop: asyncio.AbstractEventLoop, signal=None):
         loop.close()
 
 
-def default_exception_handler(loop: asyncio.AbstractEventLoop, context):
+def default_exception_handler(loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+    """Loop exception handler installed by AsyncDB drivers.
+
+    Reports the context through ``loop.default_exception_handler`` (message,
+    exception traceback and, in asyncio debug mode, the source traceback) and
+    never raises: asyncio does not propagate an exception raised inside a loop
+    exception handler, it only logs it again as "Unhandled error in exception
+    handler", turning a single warning (e.g. "Unclosed client session") into
+    several error tracebacks.
+    """
     logging.debug(f"Asyncio Exception Handler Caught: {context!s}")
 
     exception = context.get("exception")
     msg = context.get("message", "")
     task = context.get("task") or context.get("future")
 
+    if isinstance(exception, asyncio.CancelledError):
+        return  # Task cancellation should not be logged as an error.
+
+    if not exception and not msg:
+        logging.error(f"AsyncDB: Caught an error with no exception or message in context: task: {task}")
+        return
+
     # Call the default exception handler
     loop.default_exception_handler(context)
 
-    if not exception and not msg:
-        logging.error("AsyncDB: Caught an error with no exception or message in context.")
-        raise RuntimeError(f"Unknown error: task: {task}")
-
-    if isinstance(exception, asyncio.CancelledError):
-        return
-
-    try:
-        if exception:
-            exc_name = type(exception).__name__
-            task_info = f"Task {task}" if task else "Unknown task"
-            logging.error(f"{exc_name}: *{msg}* over {task_info}")
-        else:
-            logging.error(f"AsyncDB: Caught an error: {context}")
-            if task:
-                logging.exception(f"Exception raised by Task {task}, Error: {msg}")
-            raise RuntimeError(f"{msg}: task: {task}")
-    except Exception as ex:
-        logging.exception("Handler Error", exc_info=True)
-        raise RuntimeError(f"Handler Error: {ex}") from ex
+    if exception:
+        exc_name = type(exception).__name__
+        task_info = f"Task {task}" if task else "Unknown task"
+        logging.error(f"{exc_name}: *{msg}* over {task_info}")

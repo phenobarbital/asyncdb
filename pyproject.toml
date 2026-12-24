@@ -129,9 +129,11 @@ mysqlclient = [
 mariadb = [
     "aiomysql==0.3.2"
 ]
+# Floors, not exact pins: aioboto3 pins the aiobotocore release it was built
+# against, so the resolver keeps the pair consistent on its own.
 boto3 = [
-    "aiobotocore[boto3]==2.15.2",
-    "aioboto3==13.2.0"
+    "aiobotocore[boto3]>=2.15.2",
+    "aioboto3>=13.2.0"
 ]
 bigquery = [
     "google-cloud-bigquery>=3.30.0",

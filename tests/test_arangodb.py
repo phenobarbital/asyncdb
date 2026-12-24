@@ -284,6 +284,56 @@ class TestConnection:
                 await db.connection()
 
     @pytest.mark.asyncio
+    async def test_connection_failure_closes_client(self, db_params):
+        """A failed connect closes the ArangoClient, whose HTTP sessions open in __init__."""
+        with patch('asyncdb.drivers.arangodb.ArangoClient') as mock_client:
+            mock_instance = MagicMock()
+            mock_instance.db = AsyncMock(side_effect=Exception("Can't connect to host(s)"))
+            mock_instance.close = AsyncMock()
+            mock_client.return_value = mock_instance
+
+            db = arangodb(params=db_params)
+
+            with pytest.raises(DriverError, match="Can't connect"):
+                await db.connection()
+
+            mock_instance.close.assert_awaited_once()
+            assert db._client is None
+            assert db._connected is False
+
+    @pytest.mark.asyncio
+    async def test_connection_failure_survives_close_error(self, db_params):
+        """An error while closing the client does not mask the connection error."""
+        with patch('asyncdb.drivers.arangodb.ArangoClient') as mock_client:
+            mock_instance = MagicMock()
+            mock_instance.db = AsyncMock(side_effect=Exception("Connection failed"))
+            mock_instance.close = AsyncMock(side_effect=RuntimeError("close failed"))
+            mock_client.return_value = mock_instance
+
+            db = arangodb(params=db_params)
+
+            with pytest.raises(DriverError, match="Connection failed"):
+                await db.connection()
+
+            assert db._client is None
+
+    @pytest.mark.asyncio
+    async def test_reconnect_closes_previous_client(self, db_params, mock_arango_client):
+        """Calling connection() again closes the previous client instead of leaking it."""
+        first_client = MagicMock()
+        first_client.close = AsyncMock()
+
+        db = arangodb(params=db_params)
+        db._client = first_client
+
+        await db.connection()
+
+        first_client.close.assert_awaited_once()
+        assert db._client is mock_arango_client['client_instance']
+
+        await db.close()
+
+    @pytest.mark.asyncio
     async def test_close_connection(self, db_instance_mock):
         """Test closing connection."""
         assert db_instance_mock._connected is True
