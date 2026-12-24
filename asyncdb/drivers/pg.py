@@ -55,6 +55,7 @@ from ..interfaces.cursors import DBCursorBackend
 from ..models import Model
 from ..utils.encoders import DefaultEncoder
 from ..utils.types import Entity
+from ._pg_filters import model_where
 from .base import BasePool
 from .sql import SQLCursor, SQLDriver
 
@@ -1505,24 +1506,10 @@ class pg(SQLDriver, DBCursorBackend, ModelBackend):
         except AttributeError:
             table = _model.__name__
         fields = _model.columns()
-        _filter = {}
-        if "where" in kwargs:
-            condition = self._where(fields, **kwargs["where"])
-        else:
-            for name, field in fields.items():
-                if name in kwargs:
-                    try:
-                        val = kwargs[name]
-                    except AttributeError:
-                        continue
-                    ## getting the value of column:
-                    datatype = field.type
-                    value = Entity.toSQL(val, datatype)
-                    _filter[name] = value
-            condition = self._where(fields, **_filter)
+        condition, params = model_where(fields, kwargs)
         _get = f"SELECT * FROM {table} {condition}"
         try:
-            return await self._connection.fetchrow(_get)
+            return await self._connection.fetchrow(_get, *params)
         except Exception as e:
             raise DriverError(f"Error: Model Fetch over {table}: {e}") from e
 
@@ -1537,27 +1524,11 @@ class pg(SQLDriver, DBCursorBackend, ModelBackend):
         except AttributeError:
             table = _model.__name__
         fields = _model.columns(_model)
-        _filter = {}
         columns = ",".join(args) if args else "*"
-
-        # NEW: allow a logical expression via "where"
-        if "where" in kwargs:
-            condition = self._where(fields, **kwargs["where"])
-        else:
-            for name, field in fields.items():
-                if name in kwargs:
-                    try:
-                        val = kwargs[name]
-                    except AttributeError:
-                        continue
-                    ## getting the value of column:
-                    datatype = field.type
-                    value = Entity.toSQL(val, datatype)
-                    _filter[name] = value
-            condition = self._where(fields, **_filter)
+        condition, params = model_where(fields, kwargs)
         _get = f"SELECT {columns} FROM {table} {condition}"
         try:
-            return await self._connection.fetch(_get)
+            return await self._connection.fetch(_get, *params)
         except Exception as e:
             raise DriverError(f"Error: Model GET over {table}: {e}") from e
 
@@ -1603,26 +1574,11 @@ class pg(SQLDriver, DBCursorBackend, ModelBackend):
         except AttributeError:
             table = _model.__name__
         fields = _model.columns(_model)
-        _filter = {}
         columns = ",".join(args) if args else ",".join(fields)
-
-        if "where" in kwargs:
-            condition = self._where(fields, **kwargs["where"])
-        else:
-            for name, field in fields.items():
-                if name in kwargs:
-                    try:
-                        val = kwargs[name]
-                    except AttributeError:
-                        continue
-                    ## getting the value of column:
-                    datatype = field.type
-                    value = Entity.toSQL(val, datatype)
-                    _filter[name] = value
-            condition = self._where(fields, **_filter)
+        condition, params = model_where(fields, kwargs)
         _get = f"SELECT {columns} FROM {table} {condition}"
         try:
-            return await self._connection.fetchrow(_get)
+            return await self._connection.fetchrow(_get, *params)
         except Exception as e:
             raise DriverError(f"Error: Model GET over {table}: {e}") from e
 
