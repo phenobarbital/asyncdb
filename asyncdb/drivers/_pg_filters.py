@@ -1,4 +1,4 @@
-"""Parameterized predicates for PostgreSQL model reads."""
+"""Parameterized predicates for PostgreSQL model operations."""
 
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -9,6 +9,7 @@ from uuid import UUID
 from ..utils.types import Entity, strtobool
 
 _COMPARISONS = {
+    "$eq": "=",
     "$ne": "<>",
     "$gt": ">",
     "$gte": ">=",
@@ -19,7 +20,9 @@ _COMPARISONS = {
 }
 
 
-def model_where(fields: dict, filters: dict) -> tuple[str, list[Any]]:
+def model_where(
+    fields: dict, filters: dict | None, *, required: bool = False, offset: int = 0
+) -> tuple[str, list[Any]]:
     """Compile a structured model filter and its positional arguments."""
     params: list[Any] = []
 
@@ -36,12 +39,14 @@ def model_where(fields: dict, filters: dict) -> tuple[str, list[Any]]:
             elif datatype in (date, datetime, time):
                 value = datatype.fromisoformat(value)
         params.append(value)
-        return f"${len(params)}"
+        return f"${offset + len(params)}"
 
     def membership(key: str, values: list, negate: bool, datatype: Any) -> str:
         if not isinstance(values, (list, tuple)):
             raise ValueError("Membership filters require a list of values")
         if not values:
+            if required:
+                raise ValueError("Membership filters on writes require at least one value")
             return "TRUE" if negate else "FALSE"
         placeholders = ", ".join(bind(item, datatype) for item in values)
         operator = "NOT IN" if negate else "IN"
@@ -96,10 +101,16 @@ def model_where(fields: dict, filters: dict) -> tuple[str, list[Any]]:
                 raise ValueError("Unknown filter field")
         return " AND ".join(parts)
 
+    if filters is None and required:
+        raise ValueError("A WHERE filter is required for model writes")
+    if not isinstance(filters, dict):
+        raise ValueError("Expected a filter object")
     if "where" in filters:
         if len(filters) != 1:
             raise ValueError("Combine filter fields inside the where object")
         filters = filters["where"]
     if not isinstance(filters, dict):
         raise ValueError("Expected a filter object")
+    if required and not filters:
+        raise ValueError("A WHERE filter is required for model writes")
     return (f"WHERE {expression(filters)}" if filters else ""), params
